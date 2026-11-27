@@ -75,6 +75,11 @@ Verify        : open the NIST API Link above,
 - **Not closed yet**: the NIST endpoint returns a 404 for future draw times.
   The script prints "No NIST pulse is published yet…" — wait until after close
   and rerun.
+- **Stalled beacon**: a 404 can also mean the beacon itself is behind. If the
+  beacon's newest pulse is older than a *past* draw time, the script reports a
+  NIST outage (with the beacon head's timestamp and pulse index) instead of
+  blaming the market. Wait for the beacon to resume publishing, then rerun;
+  check `https://beacon.nist.gov/beacon/2.0/pulse/last`.
 - **Beacon fallback**: if NIST is genuinely unreachable at draw time, the
   committed rule uses the first pulse issued at or after `closeTime + 1 hour`.
   Transient `5xx`/`429` responses and connection errors are retried (2× with

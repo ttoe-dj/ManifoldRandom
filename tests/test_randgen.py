@@ -194,12 +194,54 @@ class TestNistPulse(unittest.TestCase):
             self.assertNotIn(str(1700000040000 + randgen.PULSE_FALLBACK_OFFSET_MS), url)
             self.assertEqual(get.call_count, 3)
 
-    def test_future_404_does_not_fall_back(self):
+    def test_future_404_raises_future_pulse(self):
+        future_ts = int(randgen.time.time() * 1000) + 3_600_000
         side_effect = [FakeResponse(None, status_code=404)]
         with mock.patch.object(randgen.SESSION, "get", side_effect=side_effect) as get:
             with self.assertRaises(randgen.FuturePulseError):
-                randgen.nist_pulse(1700000040000)
+                randgen.nist_pulse(future_ts)
             self.assertEqual(get.call_count, 1)
+
+    def test_past_404_with_lagging_beacon_raises_beacon_lag(self):
+        ts = 1700000040000  # in the past
+        head = {"pulse": {"pulseIndex": 5, "timeStamp": "2023-11-14T22:00:00.000Z"}}
+        side_effect = [FakeResponse(None, status_code=404), FakeResponse(head)]
+        with mock.patch.object(randgen.SESSION, "get", side_effect=side_effect) as get:
+            with self.assertRaises(randgen.BeaconLagError) as ctx:
+                randgen.nist_pulse(ts)
+            self.assertEqual(get.call_count, 2)
+        msg = str(ctx.exception)
+        self.assertIn("stalled", msg)
+        self.assertIn("index 5", msg)
+        self.assertIn("NIST outage", msg)
+
+    def test_past_404_with_unknown_head_falls_back(self):
+        ts = 1700000040000
+        side_effect = [
+            FakeResponse(None, status_code=404),
+            FakeResponse(None, status_code=503),
+            FakeResponse(NIST_PULSE),
+        ]
+        with mock.patch.object(randgen.SESSION, "get", side_effect=side_effect) as get:
+            url, _ = randgen.nist_pulse(ts)
+            self.assertIn(str(ts + randgen.PULSE_FALLBACK_OFFSET_MS), url)
+            self.assertEqual(get.call_count, 3)
+
+    def test_fallback_lag_reports_original_draw_time(self):
+        ts = 1700000040000  # 2023-11-14T22:14:00Z
+        head = {"pulse": {"pulseIndex": 5, "timeStamp": "2023-11-14T22:00:00.000Z"}}
+        side_effect = [
+            FakeResponse(None, status_code=404),  # primary pulse/time
+            FakeResponse(None, status_code=503),  # primary beacon head -> None
+            FakeResponse(None, status_code=404),  # fallback pulse/time
+            FakeResponse(head),                   # fallback beacon head
+        ]
+        with mock.patch.object(randgen.SESSION, "get", side_effect=side_effect):
+            with self.assertRaises(randgen.BeaconLagError) as ctx:
+                randgen.nist_pulse(ts)
+        msg = str(ctx.exception)
+        self.assertIn("2023-11-14 22:14:00 UTC", msg)
+        self.assertNotIn("23:14:00", msg)
 
 
 class TestProofGapNote(unittest.TestCase):

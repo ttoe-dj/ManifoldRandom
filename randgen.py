@@ -37,6 +37,10 @@ class FuturePulseError(DrawError):
     """The draw time has no published pulse yet (market not closed)."""
 
 
+class BeaconLagError(DrawError):
+    """The beacon's newest pulse predates the draw time (NIST outage/lag)."""
+
+
 def extract_slug(url: str) -> str:
     """Return the slug (last path segment) from a Manifold market URL."""
     parsed = urlparse(url.strip())
@@ -219,14 +223,23 @@ def select_draw_time(market: dict) -> tuple[int, str]:
     )
 
 
-def _try_pulse(url: str) -> dict:
+def _try_pulse(url: str, ts_ms: int, draw_ts_ms: int | None = None) -> dict:
     """GET a NIST pulse URL, retrying transient failures.
+
+    ``ts_ms`` is the time encoded in ``url`` (the fallback URL asks for a later
+    time); ``draw_ts_ms`` is the market's committed draw time, used only for
+    messaging so a lag detected on the fallback URL still names the real close
+    time. Defaults to ``ts_ms``.
 
     Transient 5xx/429 responses and connection errors are retried up to
     RETRY_ATTEMPTS with backoff, so nist_pulse only falls back to closeTime+1h
-    when the beacon is genuinely unreachable, not on a single blip. A 404 means
-    the pulse is genuinely in the future and is never retried.
+    when the beacon is genuinely unreachable, not on a single blip. A 404 is
+    never retried, but it is ambiguous: it means no pulse exists at/after
+    ``ts_ms``, which happens both when the draw time is genuinely in the future
+    and when the beacon itself has stalled with its head behind a past draw
+    time. The beacon's current head disambiguates the two.
     """
+    draw_ts = ts_ms if draw_ts_ms is None else draw_ts_ms
     resp: requests.Response | None = None
     for attempt in range(1, RETRY_ATTEMPTS + 1):
         try:
@@ -238,11 +251,32 @@ def _try_pulse(url: str) -> dict:
             raise DrawError(f"Could not reach NIST beacon ({url}): {exc}")
         code = resp.status_code
         if code == 404:
-            raise FuturePulseError(
-                "No NIST pulse is published yet for this draw time "
-                f"({url}).\n"
-                "The market draw time is in the future or has not closed;"
-                " wait until after close, then rerun."
+            now_ms = int(time.time() * 1000)
+            if draw_ts > now_ms:
+                draw_utc, _ = _fmt_time(draw_ts)
+                raise FuturePulseError(
+                    "No NIST pulse is published yet for this draw time "
+                    f"({url}).\n"
+                    f"The market draw time ({draw_utc}) is in the future or has"
+                    " not closed; wait until after close, then rerun."
+                )
+            head = _beacon_head()
+            head_ms = _iso_to_ms(str((head or {}).get("timeStamp", "")))
+            if head is not None and head_ms is not None and head_ms < ts_ms:
+                head_utc, _ = _fmt_time(head_ms)
+                draw_utc, _ = _fmt_time(draw_ts)
+                raise BeaconLagError(
+                    "The NIST beacon appears to be stalled: its latest pulse is"
+                    f" {head_utc} (index {head.get('pulseIndex', '?')}), but"
+                    f" this draw time is {draw_utc}. No pulse exists at/after"
+                    " the draw time yet - this is a NIST outage, not a market"
+                    " issue.\n"
+                    f"Beacon head : {NIST_BASE}/pulse/last\n"
+                    "Retry after the beacon resumes publishing pulses."
+                )
+            raise DrawError(
+                f"NIST beacon returned 404 for {url}, but its head is not"
+                " before the draw time (unexpected beacon response)."
             )
         if code == 200:
             break
@@ -265,20 +299,23 @@ def _try_pulse(url: str) -> dict:
 def nist_pulse(ts_ms: int) -> tuple[str, dict]:
     """Fetch the first NIST pulse issued at-or-after ts_ms.
 
-    A 404 means even the draw time has no published pulse beyond the beacon's
-    current head (still in the future); the user must wait and rerun. Only
-    genuine beacon availability failures trigger the documented fallback: the
-    first pulse at-or-after ts_ms + PULSE_FALLBACK_OFFSET_MS.
+    A 404 means no pulse exists at/after the draw time: either the draw time is
+    genuinely in the future, or the beacon has stalled with its head behind a
+    past draw time (see BeaconLagError). Both are reported to the user and never
+    retried. Only genuine beacon availability failures trigger the documented
+    fallback: the first pulse at-or-after ts_ms + PULSE_FALLBACK_OFFSET_MS.
     """
     primary = f"{NIST_BASE}/pulse/time/{ts_ms}"
     try:
-        return primary, _try_pulse(primary)
-    except FuturePulseError:
+        return primary, _try_pulse(primary, ts_ms)
+    except (FuturePulseError, BeaconLagError):
         raise
     except DrawError:
         fallback_ms = ts_ms + PULSE_FALLBACK_OFFSET_MS
         fallback_url = f"{NIST_BASE}/pulse/time/{fallback_ms}"
-        return fallback_url, _try_pulse(fallback_url)
+        return fallback_url, _try_pulse(
+            fallback_url, fallback_ms, draw_ts_ms=ts_ms
+        )
 
 
 def to_result(output_hex: str, max_val: int) -> tuple[int, int]:
@@ -310,6 +347,24 @@ def _iso_to_ms(iso: str) -> int | None:
     except ValueError:
         return None
     return int(dt.timestamp() * 1000)
+
+
+def _beacon_head() -> dict | None:
+    """Return the beacon's newest published pulse, or None if unavailable.
+
+    Used only to disambiguate a 404: if the head predates a *past* draw time the
+    beacon itself is behind, which is a NIST outage rather than a market that
+    has not closed.
+    """
+    try:
+        resp = SESSION.get(f"{NIST_BASE}/pulse/last", timeout=20)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+    except (requests.RequestException, ValueError):
+        return None
+    pulse = data.get("pulse", data)
+    return pulse if isinstance(pulse, dict) else None
 
 
 def _gap_note(ts_ms: int, pulse: dict) -> str | None:

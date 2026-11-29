@@ -1,4 +1,5 @@
 import argparse
+import json
 import re
 import sys
 import time
@@ -22,6 +23,17 @@ PULSE_FALLBACK_OFFSET_MS = 3600_000  # 1 hour, applied if NIST is unreachable
 CLOSETIME_SANITY_WINDOW_MS = 10 * 365.25 * 86400 * 1000  # ~10 years
 MAX_RANGE_CAP = 1_000_000_000
 GAP_NOTE_THRESHOLD_MS = 2 * 3600_000  # warn when pulse is much later than close
+# League of Entropy drand mainnet ("default" chain). Independent relays serve
+# the same immutable, BLS-signed rounds; at least two must agree on a draw.
+DRAND_BASES = (
+    "https://api.drand.sh",
+    "https://api2.drand.sh",
+    "https://api3.drand.sh",
+    "https://drand.cloudflare.com",
+)
+DRAND_GENESIS_MS = 1595431050000  # 2020-07-22T14:57:30Z
+DRAND_PERIOD_MS = 30_000
+DRAND_CUTOFF_MS = 1795842000000  # 2026-11-28 00:00 EST (UTC-5): drand starts
 ETF_TZ = ZoneInfo("America/New_York")
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_ATTEMPTS = 3
@@ -39,6 +51,10 @@ class FuturePulseError(DrawError):
 
 class BeaconLagError(DrawError):
     """The beacon's newest pulse predates the draw time (NIST outage/lag)."""
+
+
+class FutureRoundError(DrawError):
+    """The drand round for the draw time is not published yet."""
 
 
 def extract_slug(url: str) -> str:
@@ -318,6 +334,111 @@ def nist_pulse(ts_ms: int) -> tuple[str, dict]:
         )
 
 
+def drand_round(ts_ms: int) -> int:
+    """First drand round at or after ``ts_ms`` (round 1 is the earliest)."""
+    delta = ts_ms - DRAND_GENESIS_MS
+    if delta <= 0:
+        return 1
+    return -(-delta // DRAND_PERIOD_MS)  # ceiling division
+
+
+def drand_round_time_ms(round_no: int) -> int:
+    """Nominal publication time of a drand round, in milliseconds."""
+    return DRAND_GENESIS_MS + round_no * DRAND_PERIOD_MS
+
+
+def _validate_drand_payload(data: object, round_no: int) -> dict:
+    """Return a normalized drand pulse, or raise DrawError if malformed."""
+    if not isinstance(data, dict) or data.get("round") != round_no:
+        raise DrawError(f"drand relay returned the wrong round (expected {round_no})")
+    randomness = data.get("randomness")
+    signature = data.get("signature")
+    if not isinstance(randomness, str) or not re.fullmatch(
+        r"[0-9a-fA-F]{64}", randomness
+    ):
+        raise DrawError("drand relay returned invalid randomness")
+    if not isinstance(signature, str) or not signature:
+        raise DrawError("drand relay returned no signature")
+    return {
+        "round": round_no,
+        "randomness": randomness.lower(),
+        "signature": signature,
+    }
+
+
+def _drand_fetch_one(base: str, round_no: int) -> tuple[str, dict] | None:
+    """Fetch one round from one relay; None if that relay cannot serve it.
+
+    Transient 5xx/429 responses and connection errors are retried like the
+    other HTTP reads. A 404 means this relay has no record of the round, and
+    any malformed payload is treated as a bad relay: both just move us on to
+    the next relay, since a second independent relay must still agree.
+    """
+    url = f"{base}/public/{round_no}"
+    resp: requests.Response | None = None
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            resp = SESSION.get(url, timeout=20)
+        except requests.RequestException:
+            if attempt < RETRY_ATTEMPTS:
+                time.sleep(_retry_delay(attempt))
+                continue
+            return None
+        code = resp.status_code
+        if code == 200:
+            break
+        if code == 404 or code not in RETRY_STATUSES:
+            return None
+        if attempt < RETRY_ATTEMPTS:
+            time.sleep(_retry_delay(attempt))
+        else:
+            return None
+    try:
+        data = resp.json()
+    except ValueError:
+        return None
+    try:
+        return url, _validate_drand_payload(data, round_no)
+    except DrawError:
+        return None
+
+
+def drand_pulse(ts_ms: int) -> tuple[str, dict]:
+    """Fetch the first drand round at/after ts_ms, confirmed by two relays."""
+    round_no = drand_round(ts_ms)
+    round_ms = drand_round_time_ms(round_no)
+    if round_ms > int(time.time() * 1000) + 2000:  # small clock-skew allowance
+        round_utc, _ = _fmt_time(round_ms)
+        raise FutureRoundError(
+            f"No drand round is published yet for this draw time (round"
+            f" {round_no}, {round_utc}). Wait until after that time, then rerun."
+        )
+    checked: list[tuple[str, dict]] = []
+    for base in DRAND_BASES:
+        got = _drand_fetch_one(base, round_no)
+        if got is None:
+            continue
+        checked.append(got)
+        if len(checked) == 2:
+            break
+    if not checked:
+        raise DrawError(
+            "Could not reach any drand relay for round"
+            f" {round_no}; try again in a few seconds."
+        )
+    if len(checked) < 2:
+        raise DrawError(
+            f"Only one drand relay served round {round_no}; cannot cross-check."
+            " Try again in a few seconds."
+        )
+    (url, pulse), (_, other) = checked
+    if pulse["randomness"] != other["randomness"]:
+        raise DrawError(
+            f"drand relays disagree on round {round_no}; refusing to draw."
+        )
+    return url, pulse
+
+
 def to_result(output_hex: str, max_val: int) -> tuple[int, int]:
     """Map a 512-bit hex value into [1, max_val]. Returns (result, decimal)."""
     decimal_val = int(output_hex, 16)
@@ -413,7 +534,64 @@ def format_proof(
     return "\n".join(lines)
 
 
-def print_description(url: str, max_val: int) -> str:
+def format_drand_proof(
+    market_url: str,
+    source: str,
+    ts_ms: int,
+    pulse_url: str,
+    pulse: dict,
+    max_val: int,
+    result: int,
+    decimal_val: int,
+) -> str:
+    """Proof for a drand draw, laid out like the NIST proof."""
+    utc, et = _fmt_time(ts_ms)
+    round_utc, _ = _fmt_time(drand_round_time_ms(pulse["round"]))
+    lines = [
+        "--- RESOLUTION PROOF ---",
+        f"Market        : {market_url}",
+        f"Draw Source   : {source} ({ts_ms} ms) [drand]",
+        f"Draw Time     : {utc} ({et})",
+        f"Target Range  : 1 to {max_val}",
+        f"Drand API Link: {pulse_url}",
+        "Chain         : League of Entropy mainnet (30 s rounds)",
+        f"Round         : {pulse['round']}",
+        f"Round Time    : {round_utc}",
+        f"Randomness    : {pulse['randomness']}",
+        f"Formula       : (int(randomness, 16) % {max_val}) + 1",
+        f"Decimal_Value : {decimal_val}",
+        f"FINAL RESULT  : {result}",
+        "Verify        : open the Drand API Link above,",
+        f"               compute int(randomness, 16) % {max_val} + 1",
+        "               (the round's BLS signature can be checked against",
+        f"                the public key at {DRAND_BASES[0]}/info)",
+    ]
+    return "\n".join(lines)
+
+
+def print_description(url: str, max_val: int, source: str = "drand") -> str:
+    if source == "nist":
+        return (
+            "RANDOM NUMBER COMMITMENT\n"
+            "\n"
+            f"Market  : {url}\n"
+            f"Range   : 1 to {max_val}\n"
+            "\n"
+            f"This market resolves to an integer in 1..{max_val}.\n"
+            "\n"
+            f"Result = (int(outputValue, 16) mod {max_val}) + 1\n"
+            "where outputValue is the first NIST Randomness Beacon 2.0 pulse\n"
+            "issued at or after this market's closeTime (pulses are normally 60 s\n"
+            "apart; if the beacon had a service gap around close time, the first\n"
+            "pulse after the gap is used):\n"
+            "  https://beacon.nist.gov/beacon/2.0/pulse/time/<closeTime_ms>\n"
+            "\n"
+            "Anyone can verify: open that link, take outputValue (128 hex\n"
+            f"characters), and compute int(outputValue, 16) mod {max_val} + 1.\n"
+            "\n"
+            "If the beacon is unreachable at resolution time, use the first pulse\n"
+            "issued at or after closeTime + 1 hour.\n"
+        )
     return (
         "RANDOM NUMBER COMMITMENT\n"
         "\n"
@@ -422,18 +600,23 @@ def print_description(url: str, max_val: int) -> str:
         "\n"
         f"This market resolves to an integer in 1..{max_val}.\n"
         "\n"
-        f"Result = (int(outputValue, 16) mod {max_val}) + 1\n"
-        "where outputValue is the first NIST Randomness Beacon 2.0 pulse\n"
-        "issued at or after this market's closeTime (pulses are normally 60 s\n"
-        "apart; if the beacon had a service gap around close time, the first\n"
-        "pulse after the gap is used):\n"
-        "  https://beacon.nist.gov/beacon/2.0/pulse/time/<closeTime_ms>\n"
+        f"Result = (int(randomness, 16) mod {max_val}) + 1\n"
+        "where randomness is from the League of Entropy drand mainnet\n"
+        '("default" chain, 30-second rounds). The round is the first one\n'
+        "issued at or after this market's closeTime:\n"
+        f"  round = ceil((closeTime_ms - {DRAND_GENESIS_MS}) / {DRAND_PERIOD_MS}),\n"
+        "          minimum 1\n"
+        f"  {DRAND_BASES[0]}/public/<round>\n"
         "\n"
-        "Anyone can verify: open that link, take outputValue (128 hex\n"
-        f"characters), and compute int(outputValue, 16) mod {max_val} + 1.\n"
+        "Anyone can verify: open that link, take randomness (64 hex\n"
+        f"characters), and compute int(randomness, 16) mod {max_val} + 1.\n"
+        "Each round carries a BLS signature verifiable against the public\n"
+        f"key at {DRAND_BASES[0]}/info; a draw is accepted only when two\n"
+        "independent relays return the same randomness.\n"
         "\n"
-        "If the beacon is unreachable at resolution time, use the first pulse\n"
-        "issued at or after closeTime + 1 hour.\n"
+        "If a relay is temporarily unreachable at resolution time, retry\n"
+        "later: the round is historical and immutable, so no time-based\n"
+        "fallback applies.\n"
     )
 
 
@@ -472,20 +655,82 @@ def trader_report(market: dict, x: int) -> str:
     )
 
 
-def run_draw(url: str, max_val: int) -> int:
+def _description_mentions_nist(market: dict) -> bool:
+    """Best-effort check for an explicit NIST commitment in the description.
+
+    Manifold descriptions are ProseMirror JSON objects, so search their
+    serialized text as well as plain strings.
+    """
+    description = market.get("description")
+    if description is None:
+        return False
+    if isinstance(description, str):
+        text = description.lower()
+    else:
+        try:
+            text = json.dumps(description, ensure_ascii=False).lower()
+        except (TypeError, ValueError):
+            text = str(description).lower()
+    return "nist" in text
+
+
+def _effective_source(market: dict, requested: str | None) -> str:
+    """Select the algorithm from the market's creation date.
+
+    Markets created before 2026-11-28 00:00 ET — or with no creation time —
+    use the original NIST algorithm; later ones use drand. A description
+    that explicitly commits to NIST also stays on NIST. An explicit
+    ``--source drand`` is refused for a pre-cutoff market, so the date rule
+    cannot be bypassed. ``requested=None`` means "choose by date".
+    """
+    created = market.get("createdTime")
+    old = not isinstance(created, (int, float)) or created < DRAND_CUTOFF_MS
+    if old or _description_mentions_nist(market):
+        if requested == "drand":
+            raise DrawError(
+                "This market was created before 2026-11-28 00:00 ET (or is"
+                " committed to NIST), so it must resolve with the NIST"
+                " algorithm. Do not pass --source drand."
+            )
+        return "nist"
+    return requested or "drand"
+
+
+def run_draw(url: str, max_val: int, source: str | None = None) -> int:
+    """Draw for a market; ``source=None`` selects by creation date."""
     slug = extract_slug(url)
     market = fetch_market(slug)
-    ts_ms, source = select_draw_time(market)
-    pulse_url, pulse = nist_pulse(ts_ms)
-    result, decimal_val = to_result(pulse["outputValue"], max_val)
-    print(format_proof(url, source, ts_ms, pulse_url, pulse, max_val, result, decimal_val))
+    effective = _effective_source(market, source)
+    ts_ms, draw_time_source = select_draw_time(market)
+    if effective == "nist":
+        pulse_url, pulse = nist_pulse(ts_ms)
+        result, decimal_val = to_result(pulse["outputValue"], max_val)
+        proof = format_proof(
+            url, draw_time_source, ts_ms, pulse_url, pulse,
+            max_val, result, decimal_val,
+        )
+    else:
+        pulse_url, pulse = drand_pulse(ts_ms)
+        result, decimal_val = to_result(pulse["randomness"], max_val)
+        proof = format_drand_proof(
+            url, draw_time_source, ts_ms, pulse_url, pulse,
+            max_val, result, decimal_val,
+        )
+    print(proof)
+    if effective == "drand" and source is None:
+        print(
+            "NOTE: drand selected (market created on/after 2026-11-28 ET);"
+            " earlier markets use the NIST algorithm.",
+            file=sys.stderr,
+        )
     print(trader_report(market, result))
     return result
 
 
-def ask_loop() -> None:
+def ask_loop(source: str | None = None) -> None:
     """Interactively prompt for a market URL and range until the user exits."""
-    print("RandGen: verifiable NIST draw for Manifold markets.")
+    label = source or "date-selected"
+    print(f"RandGen: verifiable {label} draw for Manifold markets.")
     print("Enter a market URL and a range (1..MAX); empty URL exits.\n")
     while True:
         try:
@@ -510,7 +755,7 @@ def ask_loop() -> None:
             continue
         print()
         try:
-            run_draw(url, max_val)
+            run_draw(url, max_val, source=source)
         except DrawError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
         print()
@@ -518,12 +763,19 @@ def ask_loop() -> None:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
-        description="Verifiable random draw for a Manifold market using the"
-        " NIST Randomness Beacon. Range is always 1..MAX."
+        description="Verifiable random draw for a Manifold market. Markets"
+        " created on/after 2026-11-28 00:00 ET use the drand beacon; earlier"
+        " ones use the NIST beacon. Range is always 1..MAX."
     )
     parser.add_argument("url", nargs="?", help="Manifold market URL")
     parser.add_argument(
         "max", type=int, nargs="?", help="upper bound of the range (inclusive)"
+    )
+    parser.add_argument(
+        "--source",
+        choices=("drand", "nist"),
+        default=None,
+        help="force a source instead of choosing by market creation date",
     )
     parser.add_argument(
         "--ask",
@@ -536,9 +788,10 @@ def main(argv: list[str]) -> int:
         help="print the pre-commit market-description text and exit",
     )
     args = parser.parse_args(argv)
+    source = args.source  # None = choose by market creation date
 
     if args.ask:
-        ask_loop()
+        ask_loop(source=source)
         return 0
 
     if not args.url or args.max is None:
@@ -548,11 +801,11 @@ def main(argv: list[str]) -> int:
         parser.error(f"max must be between 2 and {MAX_RANGE_CAP}")
 
     if args.description:
-        print(print_description(args.url, args.max))
+        print(print_description(args.url, args.max, source=source or "drand"))
         return 0
 
     try:
-        run_draw(args.url, args.max)
+        run_draw(args.url, args.max, source=source)
     except DrawError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
